@@ -1,5 +1,6 @@
 #include <M5Unified.h>
 #include <ArduinoJson.h>
+#include <cmath>
 
 namespace {
 constexpr uint32_t SERIAL_BAUD = 115200;
@@ -11,12 +12,44 @@ constexpr bool SLEEP_DISPLAY_ON_DISCONNECT = true;
 constexpr uint8_t DISPLAY_BRIGHTNESS = 120;
 constexpr int SCREEN_W = 320;
 constexpr int SCREEN_H = 240;
+constexpr int FIVE_HOUR_CARD_Y = 34;
+constexpr int WEEKLY_CARD_Y = 108;
+constexpr int SENSOR_COUNT = 3;
+constexpr int TILE_W = 148;
+constexpr int TILE_H = 87;
+constexpr uint32_t TILE_TRANSITION_MS = 600;
+constexpr uint32_t TILE_FRAME_INTERVAL_MS = 33;
+constexpr int MISSING_TEMPERATURE = -32768;
+constexpr const char* SENSOR_LABELS[SENSOR_COUNT] = {"GPU 0 CORE", "GPU 1 CORE", "CPU"};
+constexpr const char* MEMORY_TEMPERATURE_LABELS[SENSOR_COUNT] = {"GPU 0 MEM", "GPU 1 MEM", "CPU"};
+constexpr const char* SENSOR_KEYS[SENSOR_COUNT] = {"gpu0", "gpu1", "cpu"};
 
 struct WindowInfo {
   bool available = false;
   int remainingPercent = 0;
   String resetText = "--";
   String resetInText = "--";
+};
+
+struct SensorReading {
+  int temperature = MISSING_TEMPERATURE;  // Tenths of a degree Celsius.
+  int minimum = MISSING_TEMPERATURE;
+  int maximum = MISSING_TEMPERATURE;
+  bool memoryTemperature = false;
+  String power = "-- W";
+
+  bool operator!=(const SensorReading& other) const {
+    return temperature != other.temperature || minimum != other.minimum ||
+           maximum != other.maximum || memoryTemperature != other.memoryTemperature ||
+           power != other.power;
+  }
+};
+
+struct TileColorTransition {
+  uint16_t from = 0;
+  uint16_t target = 0;
+  uint16_t visible = 0;
+  uint32_t startedAt = 0;
 };
 
 struct UsageState {
@@ -30,13 +63,18 @@ struct UsageState {
   String plan = "--";
   String updated = "--";
   String error = "Waiting for PC...";
+  SensorReading sensorReadings[SENSOR_COUNT];
+  String psuOutput = "-- W";
   uint32_t lastRxMs = 0;
 };
 
 UsageState state;
 UsageState renderedState;
+TileColorTransition tileColors[SENSOR_COUNT];
+M5Canvas tileCanvas(&M5.Display);
 bool hasRenderedState = false;
 bool displayAsleep = false;
+bool showSensors = false;
 String rxLine;
 
 uint16_t colorForPercent(int percent) {
@@ -123,10 +161,12 @@ void drawStaticLayout() {
   M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
   M5.Display.setTextSize(2);
   M5.Display.setCursor(10, 8);
-  M5.Display.print("CODEX USAGE");
+  M5.Display.print(showSensors ? "PC SENSORS" : "CODEX USAGE");
 
-  drawWindowCardFrame(34, "5 HOUR LIMIT");
-  drawWindowCardFrame(108, "WEEKLY LIMIT");
+  if (showSensors) return;
+
+  drawWindowCardFrame(FIVE_HOUR_CARD_Y, "5 HOUR LIMIT");
+  drawWindowCardFrame(WEEKLY_CARD_Y, "WEEKLY LIMIT");
 
   M5.Display.drawRoundRect(8, 182, 304, 42, 7, TFT_DARKGREY);
   M5.Display.setTextSize(2);
@@ -165,28 +205,111 @@ void drawFooterContent(const UsageState& current) {
   M5.Display.printf("Updated: %s", current.updated.c_str());
 }
 
-void drawErrorContent(const UsageState& current) {
+void drawBottomLine(const UsageState& current) {
   M5.Display.fillRect(8, 225, 304, 15, TFT_BLACK);
-  if (!current.valid && current.error.length() > 0) {
+  M5.Display.setTextSize(1);
+  M5.Display.setCursor(10, 228);
+  if (!showSensors && !current.valid && current.error.length() > 0) {
     M5.Display.setTextColor(TFT_RED, TFT_BLACK);
-    M5.Display.setCursor(10, 228);
     M5.Display.print(current.error.substring(0, 48));
+  } else {
+    M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    M5.Display.print(showSensors ? "A / C: CODEX USAGE" : "A / C: PC SENSORS");
   }
 }
 
-void refreshScreen() {
-  if (!hasRenderedState) {
-    drawStaticLayout();
+String formatTemperature(int tenths) {
+  if (tenths == MISSING_TEMPERATURE) return "--";
+  return String(tenths / 10.0f, 1);
+}
+
+uint16_t blendTileColor(uint16_t from, uint16_t to, float fraction) {
+  const int red = std::lround((from >> 11) * (1 - fraction) + (to >> 11) * fraction);
+  const int green = std::lround(((from >> 5) & 63) * (1 - fraction) + ((to >> 5) & 63) * fraction);
+  const int blue = std::lround((from & 31) * (1 - fraction) + (to & 31) * fraction);
+  return (red << 11) | (green << 5) | blue;
+}
+
+uint16_t temperatureTileColor(const SensorReading& reading) {
+  if (reading.temperature == MISSING_TEMPERATURE || reading.minimum == reading.maximum) {
+    return M5.Display.color565(39, 49, 61);
   }
 
-  if (!hasRenderedState || state.connected != renderedState.connected) {
-    drawConnectionStatus(state.connected);
+  const uint16_t cold = M5.Display.color565(23, 65, 121);
+  const uint16_t warm = M5.Display.color565(118, 77, 18);
+  const uint16_t hot = M5.Display.color565(141, 34, 43);
+  const float position = static_cast<float>(reading.temperature - reading.minimum) /
+                         (reading.maximum - reading.minimum);
+  return position < 0.5f ? blendTileColor(cold, warm, 2 * position)
+                         : blendTileColor(warm, hot, 2 * position - 1);
+}
+
+void drawSensorTile(int index, const char* label, uint16_t color, const String& value,
+                    const SensorReading* reading = nullptr) {
+  const int x = 8 + (index % 2) * (TILE_W + 8);
+  const int y = 34 + (index / 2) * (TILE_H + 8);
+  const bool buffered = tileCanvas.getBuffer() != nullptr;
+  lgfx::LGFXBase& display = buffered ? static_cast<lgfx::LGFXBase&>(tileCanvas)
+                                    : static_cast<lgfx::LGFXBase&>(M5.Display);
+  const int drawX = buffered ? 0 : x;
+  const int drawY = buffered ? 0 : y;
+  display.startWrite();
+  if (buffered) display.fillScreen(TFT_BLACK);
+  display.fillRoundRect(drawX, drawY, TILE_W, TILE_H, 8, color);
+  display.setTextColor(TFT_WHITE, color);
+  display.setTextSize(1);
+  display.setCursor(drawX + 10, drawY + 9);
+  display.print(label);
+  display.setTextSize(value.length() <= 7 ? 3 : 2);
+  display.setCursor(drawX + 10, drawY + (reading ? 23 : 32));
+  display.print(value);
+  if (reading) {
+    display.setTextSize(2);
+    display.setCursor(drawX + 10, drawY + 48);
+    display.print(reading->power);
+    display.setTextSize(1);
+    display.setCursor(drawX + 10, drawY + 72);
+    display.print("MIN " + formatTemperature(reading->minimum));
+    display.setCursor(drawX + 79, drawY + 72);
+    display.print("MAX " + formatTemperature(reading->maximum));
   }
+  display.endWrite();
+  if (buffered) tileCanvas.pushSprite(x, y);
+}
+
+void drawTemperatureTile(int index) {
+  const auto& reading = state.sensorReadings[index];
+  const char* label = reading.memoryTemperature ? MEMORY_TEMPERATURE_LABELS[index] : SENSOR_LABELS[index];
+  drawSensorTile(index, label, tileColors[index].visible,
+                 formatTemperature(reading.temperature) + " C", &reading);
+}
+
+void animateTemperatureTiles() {
+  static uint32_t lastFrame = 0;
+  const uint32_t now = millis();
+  if (now - lastFrame < TILE_FRAME_INTERVAL_MS) return;
+  lastFrame = now;
+
+  for (int index = 0; index < SENSOR_COUNT; ++index) {
+    auto& color = tileColors[index];
+    if (color.visible == color.target) continue;
+    const float elapsed = static_cast<float>(now - color.startedAt) / TILE_TRANSITION_MS;
+    const float progress = min(1.0f, elapsed);
+    const float eased = progress * progress * (3 - 2 * progress);
+    const uint16_t next = blendTileColor(color.from, color.target, eased);
+    if (next != color.visible) {
+      color.visible = next;
+      drawTemperatureTile(index);
+    }
+  }
+}
+
+void refreshCodexContent() {
   if (!hasRenderedState || !windowEquals(state.fiveHour, renderedState.fiveHour)) {
-    drawWindowContent(34, state.fiveHour);
+    drawWindowContent(FIVE_HOUR_CARD_Y, state.fiveHour);
   }
   if (!hasRenderedState || !windowEquals(state.weekly, renderedState.weekly)) {
-    drawWindowContent(108, state.weekly);
+    drawWindowContent(WEEKLY_CARD_Y, state.weekly);
   }
   if (!hasRenderedState || state.creditsAvailable != renderedState.creditsAvailable ||
       state.creditsUnlimited != renderedState.creditsUnlimited ||
@@ -197,9 +320,44 @@ void refreshScreen() {
       state.updated != renderedState.updated) {
     drawFooterContent(state);
   }
+}
+
+void refreshSensorContent() {
+  for (int index = 0; index < SENSOR_COUNT; ++index) {
+    const auto& reading = state.sensorReadings[index];
+    if (!hasRenderedState || reading != renderedState.sensorReadings[index]) {
+      auto& color = tileColors[index];
+      const uint16_t target = temperatureTileColor(reading);
+      if (!hasRenderedState) {
+        color.from = color.target = color.visible = target;
+      } else if (target != color.target) {
+        color.from = color.visible;
+        color.target = target;
+        color.startedAt = millis();
+      }
+      drawTemperatureTile(index);
+    }
+  }
+  if (!hasRenderedState || state.psuOutput != renderedState.psuOutput) {
+    drawSensorTile(SENSOR_COUNT, "PSU OUTPUT", M5.Display.color565(33, 62, 66), state.psuOutput);
+  }
+}
+
+void refreshScreen() {
+  if (!hasRenderedState) {
+    drawStaticLayout();
+  }
+  if (!hasRenderedState || state.connected != renderedState.connected) {
+    drawConnectionStatus(state.connected);
+  }
+  if (showSensors) {
+    refreshSensorContent();
+  } else {
+    refreshCodexContent();
+  }
   if (!hasRenderedState || state.valid != renderedState.valid ||
       state.error != renderedState.error) {
-    drawErrorContent(state);
+    drawBottomLine(state);
   }
 
   renderedState = state;
@@ -232,6 +390,36 @@ void parseWindow(JsonVariantConst src, WindowInfo& dst) {
   dst.resetInText = String((const char*)(src["resetInText"] | "--"));
 }
 
+String formatPowerReading(JsonVariantConst value) {
+  const float power = value | NAN;
+  char powerText[8] = "--";
+  if (std::isfinite(power) && power >= 0 && power < 10000) {
+    snprintf(powerText, sizeof(powerText), "%.1f", power);
+  }
+  return String(powerText) + " W";
+}
+
+void updateSensorReading(JsonVariantConst sensor, SensorReading& reading) {
+  reading.power = formatPowerReading(sensor["powerW"]);
+  const float temperature = sensor["temperatureC"] | NAN;
+  if (!std::isfinite(temperature) || temperature <= -100 || temperature >= 200) {
+    reading.temperature = MISSING_TEMPERATURE;
+    return;
+  }
+  const bool memory = strcmp(sensor["temperatureKind"] | "", "memory") == 0;
+  if (reading.memoryTemperature != memory) {
+    reading.memoryTemperature = memory;
+    reading.minimum = reading.maximum = MISSING_TEMPERATURE;
+  }
+  reading.temperature = static_cast<int>(std::lround(temperature * 10));
+  if (reading.minimum == MISSING_TEMPERATURE) {
+    reading.minimum = reading.maximum = reading.temperature;
+  } else {
+    reading.minimum = min(reading.minimum, reading.temperature);
+    reading.maximum = max(reading.maximum, reading.temperature);
+  }
+}
+
 void handleJsonLine(const String& line) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, line);
@@ -251,6 +439,17 @@ void handleJsonLine(const String& line) {
     // Heartbeats can be the first message after a USB reconnect.  Redraw
     // here so the stale OFFLINE indicator is cleared immediately even when
     // no usage payload has arrived yet.
+    refreshScreen();
+    return;
+  }
+  if (messageType == "pc_sensors") {
+    state.connected = true;
+    state.lastRxMs = millis();
+    for (int index = 0; index < SENSOR_COUNT; ++index) {
+      updateSensorReading(doc[SENSOR_KEYS[index]], state.sensorReadings[index]);
+    }
+    state.psuOutput = formatPowerReading(doc["psuOutputW"]);
+    setDisplayAwake(true);
     refreshScreen();
     return;
   }
@@ -284,10 +483,14 @@ void handleJsonLine(const String& line) {
 void setup() {
   auto cfg = M5.config();
   M5.begin(cfg);
-  M5.Display.setRotation(1);
+  // The Core2 starts in landscape. M5GFX 0.3 changed the numeric rotation
+  // for that orientation, so keep the board's default.
   M5.Display.wakeup();
   M5.Display.setBrightness(DISPLAY_BRIGHTNESS);
   M5.Display.setTextWrap(false);
+  tileCanvas.setColorDepth(16);
+  tileCanvas.setTextWrap(false);
+  tileCanvas.createSprite(TILE_W, TILE_H);
 
   Serial.begin(SERIAL_BAUD);
   rxLine.reserve(768);
@@ -299,6 +502,11 @@ void setup() {
 
 void loop() {
   M5.update();
+  if (!displayAsleep && (M5.BtnA.wasPressed() || M5.BtnC.wasPressed())) {
+    showSensors = !showSensors;
+    hasRenderedState = false;
+    refreshScreen();
+  }
   recoverSerialIfStale();
 
   while (Serial.available() > 0) {
@@ -317,6 +525,11 @@ void loop() {
     state.connected = false;
     state.valid = false;
     state.error = "PC disconnected";
+    for (auto& reading : state.sensorReadings) {
+      reading.temperature = MISSING_TEMPERATURE;
+      reading.power = "-- W";
+    }
+    state.psuOutput = "-- W";
       if (POWER_OFF_ON_DISCONNECT) {
         refreshScreen();
         delay(700);
@@ -333,5 +546,6 @@ void loop() {
       }
   }
 
+  if (showSensors && !displayAsleep) animateTemperatureTiles();
   delay(5);
 }

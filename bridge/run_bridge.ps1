@@ -5,6 +5,7 @@ param(
     [double]$Interval = 30,
     [double]$ReconnectInterval = 2,
     [string]$CodexBin = "codex",
+    [string]$HwinfoLog,
     [switch]$Demo
 )
 

@@ -8,11 +8,13 @@ param(
     [ValidateRange(1, 3600)]
     [double]$ReconnectInterval = 2,
     [string]$CodexBin = "codex",
+    [string]$HwinfoLog = (Join-Path (Split-Path -Parent $PSScriptRoot) "hwinfo-sensors.csv"),
     [switch]$Demo,
     [switch]$SelfTest
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "pc_sensors.ps1")
 $script:SerialPort = $null
 $script:LastHeartbeatUtc = [DateTime]::MinValue
 
@@ -232,21 +234,51 @@ function New-DemoResult {
 function Resolve-CodexExecutable {
     param([Parameter(Mandatory)][string]$Name)
 
+    if ([IO.Path]::GetFileName($Name) -ne $Name) {
+        if (Test-Path -LiteralPath $Name -PathType Leaf) {
+            return (Get-Item -LiteralPath $Name).FullName
+        }
+        throw "Codex executable not found at '$Name'. Check the path passed to -CodexBin."
+    }
+
     $command = Get-Command -Name $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($command) { return $command.Source }
 
-    if ([IO.Path]::GetFileName($Name) -notin @("codex", "codex.exe")) { return $Name }
-    if (-not $env:LOCALAPPDATA) { return $Name }
-    $installRoot = Join-Path $env:LOCALAPPDATA "OpenAI\Codex\bin"
-    if (-not (Test-Path -LiteralPath $installRoot -PathType Container)) { return $Name }
-    $candidates = @()
-    $direct = Join-Path $installRoot "codex.exe"
-    if (Test-Path -LiteralPath $direct -PathType Leaf) { $candidates += Get-Item -LiteralPath $direct }
-    $candidates += Get-ChildItem -LiteralPath $installRoot -Directory -ErrorAction SilentlyContinue |
-        ForEach-Object { Get-Item -LiteralPath (Join-Path $_.FullName "codex.exe") -ErrorAction SilentlyContinue }
-    $latest = $candidates | Sort-Object -Property LastWriteTimeUtc -Descending | Select-Object -First 1
-    if ($latest) { return $latest.FullName }
-    return $Name
+    if ($Name -in @("codex", "codex.exe")) {
+        if ($env:LOCALAPPDATA) {
+            $installRoot = Join-Path $env:LOCALAPPDATA "OpenAI\Codex\bin"
+            $candidates = @(Get-Item -LiteralPath (Join-Path $installRoot "codex.exe") -ErrorAction SilentlyContinue)
+            $candidates += Get-ChildItem -LiteralPath $installRoot -Directory -ErrorAction SilentlyContinue |
+                ForEach-Object { Get-Item -LiteralPath (Join-Path $_.FullName "codex.exe") -ErrorAction SilentlyContinue }
+            $latest = $candidates | Where-Object { -not $_.PSIsContainer } |
+                Sort-Object -Property LastWriteTimeUtc -Descending | Select-Object -First 1
+            if ($latest) { return $latest.FullName }
+        }
+
+        $packages = @()
+        try {
+            $packages = @(Get-AppxPackage -Name "OpenAI.Codex" -ErrorAction Stop | Sort-Object -Property Version -Descending)
+        } catch {
+            Write-Verbose "Could not query the Codex Appx package: $($_.Exception.Message)"
+        }
+        foreach ($package in $packages) {
+            if (-not $package.InstallLocation) { continue }
+            $path = Join-Path $package.InstallLocation "app\resources\codex.exe"
+            if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
+        }
+
+        # The package cmdlet can be unavailable or denied in the calling PowerShell session.
+        $repository = "HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+        $registrations = Get-ItemProperty -Path "$repository\OpenAI.Codex_[0-9]*" -Name PackageRootFolder -ErrorAction SilentlyContinue |
+            Sort-Object -Property { [version](($_.PSChildName -split "_")[1]) } -Descending
+        foreach ($registration in $registrations) {
+            if (-not $registration.PackageRootFolder) { continue }
+            $path = Join-Path $registration.PackageRootFolder "app\resources\codex.exe"
+            if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
+        }
+    }
+
+    throw "Codex executable '$Name' was not found. Install Codex CLI or pass its full path with -CodexBin."
 }
 
 function Test-SerialPortPresent {
@@ -377,7 +409,7 @@ function Start-CodexAppServer {
         if (-not $process.Start()) { throw "Process.Start returned false" }
     } catch {
         $process.Dispose()
-        throw [InvalidOperationException]::new("Codex app-server failed to start: $($_.Exception.Message)", $_.Exception)
+        throw [InvalidOperationException]::new("Codex app-server failed to start using '$resolved': $($_.Exception.Message)", $_.Exception)
     }
 
     $stdout = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
@@ -556,6 +588,7 @@ function Invoke-SerialSession {
     $app = $null
     $nextAppRetryAt = 0.0
     $nextRefreshAt = 0.0
+    $nextSensorRefreshAt = 0.0
     $retryDelay = [Math]::Max(1.0, $ReconnectInterval)
     $refreshDelay = [Math]::Max(5.0, $Interval)
 
@@ -565,6 +598,20 @@ function Invoke-SerialSession {
         Wait-WithHeartbeat -Seconds 1.5 -App $null
         while ($true) {
             Send-HeartbeatIfDue
+            if ($clock.Elapsed.TotalSeconds -ge $nextSensorRefreshAt) {
+                if ($Demo) {
+                    Write-SerialMessage @{
+                        type = "pc_sensors"
+                        cpu = @{ temperatureC = 52; powerW = 47.6 }
+                        gpu0 = @{ temperatureC = 46; powerW = 39.2 }
+                        gpu1 = @{ temperatureC = 41; powerW = 12.8 }
+                        psuOutputW = 158.9
+                    }
+                } else {
+                    Write-SerialMessage (Get-PcSensorPayload -HwinfoLog $HwinfoLog)
+                }
+                $nextSensorRefreshAt = $clock.Elapsed.TotalSeconds + 5
+            }
             if (-not $Demo -and $null -eq $app) {
                 if ($clock.Elapsed.TotalSeconds -lt $nextAppRetryAt) {
                     Wait-WithHeartbeat -Seconds ([Math]::Min(0.25, $nextAppRetryAt - $clock.Elapsed.TotalSeconds)) -App $null
@@ -655,6 +702,62 @@ function Invoke-BridgeSelfTest {
     $fakeCommandPath = Join-Path $testRoot "fake-codex.cmd"
     $null = New-Item -Path $testRoot -ItemType Directory
     try {
+        $hwinfoTestLog = Join-Path $testRoot "hwinfo-sensors.csv"
+        @(
+            'Date;Time;"CPU (Tctl/Tdie) [C]";"CPU Package Power (SMU) [W]";"GPU Temperature [C]";"GPU Temperature [C]";"GPU 0 Temperature [C]";"GPU 0 Power [W]";"PSU Power In [W]";"PSU Power [W]"'
+            '05.12.2026;16:12:03.001;50,1;67,5;30;40;42;0;178,1;164,2'
+        ) | Set-Content -LiteralPath $hwinfoTestLog -Encoding UTF8
+        $sample = Read-HwinfoSensorLog $hwinfoTestLog
+        if ($sample.cpu.temperatureC -ne 50.1 -or $sample.cpu.powerW -ne 67.5 -or
+            $sample.gpu0.temperatureC -ne 42 -or $null -eq $sample.gpu0.powerW -or $sample.gpu0.powerW -ne 0 -or
+            $null -ne $sample.gpu1.temperatureC -or $sample.psuOutputW -ne 164.2) {
+            throw "Self-test failed: HWiNFO sensor columns"
+        }
+
+        $gadgetSample = & {
+            function Read-HwinfoGadgetSensors {
+                $sensors = ConvertFrom-Json @'
+[
+  {"Group":"CPU [#0]: Ryzen","Label":"CPU (Tctl/Tdie)","Formatted":"61.1 \u2103","Raw":"61.1"},
+  {"Group":"dGPU [#1]: NVIDIA GeForce RTX 3090","Label":"GPU \u30e1\u30e2\u30ea \u30b8\u30e3\u30f3\u30af\u30b7\u30e7\u30f3\u6e29\u5ea6","Formatted":"76.0 \u2103","Raw":"76.0"},
+  {"Group":"dGPU [#0]: NVIDIA GeForce RTX 4070: MSI","Label":"GPU Temperature","Formatted":"41.0 \u2103","Raw":"41.0"},
+  {"Group":"Corsair HX1000i","Label":"PSU \u96fb\u529b In","Formatted":"456.0 W","Raw":"456.0"},
+  {"Group":"Corsair HX1000i","Label":"PSU \u96fb\u529b Out","Formatted":"422.0 W","Raw":"422.0"}
+]
+'@
+                $sensors
+            }
+            function Read-NvidiaSensorRows {
+                [pscustomobject]@{ Index = 0; Model = 'NVIDIA GeForce RTX 3090'; TemperatureC = 53; PowerW = 41 }
+                [pscustomobject]@{ Index = 1; Model = 'NVIDIA GeForce RTX 4070'; TemperatureC = 40; PowerW = 8 }
+            }
+            Get-PcSensorPayload
+        }
+        if ($gadgetSample.cpu.temperatureC -ne 61.1 -or $gadgetSample.psuOutputW -ne 422 -or
+            $gadgetSample.gpu0.temperatureC -ne 76 -or $gadgetSample.gpu0.temperatureKind -ne "memory" -or
+            $gadgetSample.gpu0.powerW -ne 41 -or
+            $gadgetSample.gpu1.temperatureC -ne 41 -or $gadgetSample.gpu1.temperatureKind -ne "core") {
+            throw "Self-test failed: HWiNFO Gadget CPU, GPU and PSU readings"
+        }
+
+        $fakePackageRoot = Join-Path $testRoot "Codex Desktop"
+        $fakePackageExe = Join-Path $fakePackageRoot "app\resources\codex.exe"
+        $null = New-Item -Path $fakePackageExe -ItemType File -Force
+        $localAppData = $env:LOCALAPPDATA
+        try {
+            $env:LOCALAPPDATA = $testRoot
+            $resolvedPackageExe = & {
+                function Get-Command { }
+                function Get-AppxPackage {
+                    [pscustomobject]@{ InstallLocation = $fakePackageRoot; Version = [version]"1.0.0.0" }
+                }
+                Resolve-CodexExecutable "codex"
+            }
+            if ($resolvedPackageExe -ne $fakePackageExe) { throw "Self-test failed: Codex Desktop resolution without PATH" }
+        } finally {
+            $env:LOCALAPPDATA = $localAppData
+        }
+
         @'
 while ($null -ne ($line = [Console]::In.ReadLine())) {
     try { $request = ConvertFrom-Json -InputObject $line -ErrorAction Stop } catch { continue }
