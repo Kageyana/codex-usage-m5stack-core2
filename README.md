@@ -101,6 +101,8 @@ The bridge keeps running when the M5Stack is unplugged and retries the serial co
 
 Stop it with `Ctrl+C`.
 
+The first normal launch registers **Codex Usage M5Stack Core2** in Windows Task Scheduler. It starts the bridge 30 seconds after the current user signs in. The task uses the bridge arguments from that first run and allows it to keep running without a time limit. You can disable it in Task Scheduler. Start the bridge with `-NoStartupRegistration` for a manual run without creating the task. Demo runs skip registration.
+
 The bridge performs the app-server handshake and calls:
 
 ```text
