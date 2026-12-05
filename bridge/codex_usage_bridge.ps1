@@ -719,6 +719,8 @@ function Invoke-BridgeSelfTest {
                 $sensors = ConvertFrom-Json @'
 [
   {"Group":"CPU [#0]: Ryzen","Label":"CPU (Tctl/Tdie)","Formatted":"61.1 \u2103","Raw":"61.1"},
+  {"Group":"CPU [#0]: Ryzen","Label":"CPU \u30d1\u30c3\u30b1\u30fc\u30b8\u96fb\u529b","Formatted":"60.294 W","Raw":"60.294"},
+  {"Group":"CPU [#0]: Ryzen","Label":"CPU PPT","Formatted":"63.0 W","Raw":"63.0"},
   {"Group":"dGPU [#1]: NVIDIA GeForce RTX 3090","Label":"GPU \u30e1\u30e2\u30ea \u30b8\u30e3\u30f3\u30af\u30b7\u30e7\u30f3\u6e29\u5ea6","Formatted":"76.0 \u2103","Raw":"76.0"},
   {"Group":"dGPU [#0]: NVIDIA GeForce RTX 4070: MSI","Label":"GPU Temperature","Formatted":"41.0 \u2103","Raw":"41.0"},
   {"Group":"Corsair HX1000i","Label":"PSU \u96fb\u529b In","Formatted":"456.0 W","Raw":"456.0"},
@@ -733,7 +735,8 @@ function Invoke-BridgeSelfTest {
             }
             Get-PcSensorPayload
         }
-        if ($gadgetSample.cpu.temperatureC -ne 61.1 -or $gadgetSample.psuOutputW -ne 422 -or
+        if ($gadgetSample.cpu.temperatureC -ne 61.1 -or $gadgetSample.cpu.powerW -ne 60.3 -or
+            $gadgetSample.psuOutputW -ne 422 -or
             $gadgetSample.gpu0.temperatureC -ne 76 -or $gadgetSample.gpu0.temperatureKind -ne "memory" -or
             $gadgetSample.gpu0.powerW -ne 41 -or
             $gadgetSample.gpu1.temperatureC -ne 41 -or $gadgetSample.gpu1.temperatureKind -ne "core") {

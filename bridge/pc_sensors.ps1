@@ -1,3 +1,10 @@
+$script:HwinfoCpuPowerNames = @(
+    'CPU Package Power \(SMU\)'
+    'CPU Package Power'
+    'CPU \u30d1\u30c3\u30b1\u30fc\u30b8\s*\u96fb\u529b(?:\s*\(SMU\))?'
+    'CPU PPT'
+)
+
 function ConvertTo-SensorNumber {
     param([AllowNull()][object]$Value)
 
@@ -41,7 +48,7 @@ function Read-HwinfoSensorLog {
     return @{
         cpu = @{
             temperatureC = Get-HwinfoSensorValue $labels $values @('CPU \(Tctl/Tdie\)', 'CPU Package', 'Core Max') 'C'
-            powerW = Get-HwinfoSensorValue $labels $values @('CPU Package Power \(SMU\)', 'CPU Package Power', 'CPU PPT') 'W'
+            powerW = Get-HwinfoSensorValue $labels $values $script:HwinfoCpuPowerNames 'W'
         }
         gpu0 = @{
             temperatureC = Get-HwinfoSensorValue $labels $values @('GPU 0 Temperature') 'C'
@@ -158,7 +165,7 @@ function Get-PcSensorPayload {
     $gadget = @(Read-HwinfoGadgetSensors)
     $cpuSensors = @($gadget | Where-Object { $_.Group -match '^CPU\s+\[#0\]:' })
     $cpuTemperature = Get-HwinfoGadgetValue $cpuSensors @('CPU \(Tctl/Tdie\)', 'CPU Package', 'Core Max') 'C'
-    $cpuPower = Get-HwinfoGadgetValue $cpuSensors @('CPU Package Power \(SMU\)', 'CPU Package Power', 'CPU PPT') 'W'
+    $cpuPower = Get-HwinfoGadgetValue $cpuSensors $script:HwinfoCpuPowerNames 'W'
     $psuSensors = @($gadget | Where-Object { $_.Group -match 'Corsair|\bPSU\b|Power Supply' })
     $psuOutput = Get-HwinfoGadgetValue $psuSensors @('PSU Output Power', 'PSU (?:Power|\u96fb\u529b) Out(?:put)?', '(?:Total )?Power Out(?:put)?', 'PSU Power') 'W'
 
