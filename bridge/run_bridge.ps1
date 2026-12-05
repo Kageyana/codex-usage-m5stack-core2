@@ -8,7 +8,6 @@ param(
     [ValidateRange(1, 3600)]
     [double]$ReconnectInterval = 2,
     [string]$CodexBin = "codex",
-    [string]$HwinfoLog,
     [switch]$Demo,
     [switch]$NoStartupRegistration
 )
@@ -21,7 +20,7 @@ function Register-BridgeStartupTask {
 
     $windowsPowerShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $startupArguments = @('-NoProfile', '-WindowStyle', 'Hidden', '-File', ('"' + $ScriptPath + '"'), '-NoStartupRegistration')
-    foreach ($name in @('Port', 'Baud', 'Interval', 'ReconnectInterval', 'CodexBin', 'HwinfoLog')) {
+    foreach ($name in @('Port', 'Baud', 'Interval', 'ReconnectInterval', 'CodexBin')) {
         if (-not $BridgeParameters.ContainsKey($name)) { continue }
         $value = [Convert]::ToString($BridgeParameters[$name], [Globalization.CultureInfo]::InvariantCulture)
         # Double backslashes before embedded quotes and the closing quote.
@@ -42,7 +41,8 @@ function Register-BridgeStartupTask {
         $identity.Dispose()
     }
     $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
-        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ErrorAction Stop
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -RestartCount 3 -RestartInterval ([TimeSpan]::FromMinutes(1)) -ErrorAction Stop
     Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $action -Trigger $trigger -Principal $principal -Settings $settings `
         -Description 'Start the Codex usage and PC sensor bridge after sign-in.' -ErrorAction Stop | Out-Null
     Write-Host "[STARTUP] registered '$taskName' for your Windows sign-in"

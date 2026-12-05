@@ -8,7 +8,6 @@ param(
     [ValidateRange(1, 3600)]
     [double]$ReconnectInterval = 2,
     [string]$CodexBin = "codex",
-    [string]$HwinfoLog = (Join-Path (Split-Path -Parent $PSScriptRoot) "hwinfo-sensors.csv"),
     [switch]$Demo,
     [switch]$SelfTest
 )
@@ -608,7 +607,7 @@ function Invoke-SerialSession {
                         psuOutputW = 158.9
                     }
                 } else {
-                    Write-SerialMessage (Get-PcSensorPayload -HwinfoLog $HwinfoLog)
+                    Write-SerialMessage (Get-PcSensorPayload)
                 }
                 $nextSensorRefreshAt = $clock.Elapsed.TotalSeconds + 5
             }
@@ -702,18 +701,6 @@ function Invoke-BridgeSelfTest {
     $fakeCommandPath = Join-Path $testRoot "fake-codex.cmd"
     $null = New-Item -Path $testRoot -ItemType Directory
     try {
-        $hwinfoTestLog = Join-Path $testRoot "hwinfo-sensors.csv"
-        @(
-            'Date;Time;"CPU (Tctl/Tdie) [C]";"CPU Package Power (SMU) [W]";"GPU Temperature [C]";"GPU Temperature [C]";"GPU 0 Temperature [C]";"GPU 0 Power [W]";"PSU Power In [W]";"PSU Power [W]"'
-            '05.12.2026;16:12:03.001;50,1;67,5;30;40;42;0;178,1;164,2'
-        ) | Set-Content -LiteralPath $hwinfoTestLog -Encoding UTF8
-        $sample = Read-HwinfoSensorLog $hwinfoTestLog
-        if ($sample.cpu.temperatureC -ne 50.1 -or $sample.cpu.powerW -ne 67.5 -or
-            $sample.gpu0.temperatureC -ne 42 -or $null -eq $sample.gpu0.powerW -or $sample.gpu0.powerW -ne 0 -or
-            $null -ne $sample.gpu1.temperatureC -or $sample.psuOutputW -ne 164.2) {
-            throw "Self-test failed: HWiNFO sensor columns"
-        }
-
         $gadgetSample = & {
             function Read-HwinfoGadgetSensors {
                 $sensors = ConvertFrom-Json @'
