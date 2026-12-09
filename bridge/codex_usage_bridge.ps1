@@ -8,12 +8,15 @@ param(
     [ValidateRange(1, 3600)]
     [double]$ReconnectInterval = 2,
     [string]$CodexBin = "codex",
+    [ValidateRange(30, 86400)]
+    [double]$ClaudeInterval = 60,
     [switch]$Demo,
     [switch]$SelfTest
 )
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "pc_sensors.ps1")
+. (Join-Path $PSScriptRoot "claude_usage.ps1")
 $script:SerialPort = $null
 $script:LastHeartbeatUtc = [DateTime]::MinValue
 
@@ -588,6 +591,7 @@ function Invoke-SerialSession {
     $nextAppRetryAt = 0.0
     $nextRefreshAt = 0.0
     $nextSensorRefreshAt = 0.0
+    $nextClaudeRefreshAt = 0.0
     $retryDelay = [Math]::Max(1.0, $ReconnectInterval)
     $refreshDelay = [Math]::Max(5.0, $Interval)
 
@@ -610,6 +614,10 @@ function Invoke-SerialSession {
                     Write-SerialMessage (Get-PcSensorPayload)
                 }
                 $nextSensorRefreshAt = $clock.Elapsed.TotalSeconds + 5
+            }
+            if ($clock.Elapsed.TotalSeconds -ge $nextClaudeRefreshAt) {
+                Write-SerialMessage (Get-ClaudeUsageMessage -Demo:$Demo)
+                $nextClaudeRefreshAt = $clock.Elapsed.TotalSeconds + $ClaudeInterval
             }
             if (-not $Demo -and $null -eq $app) {
                 if ($clock.Elapsed.TotalSeconds -lt $nextAppRetryAt) {
@@ -696,11 +704,43 @@ function Invoke-BridgeSelfTest {
     if ($badValues.fiveHour.available) { throw "Self-test failed: invalid duration handling" }
     if ($badValues.credits.balance -ne "--") { throw "Self-test failed: invalid credit handling" }
 
+    $claude = New-ClaudeUsagePayload (ConvertFrom-Json @'
+{"five_hour":{"utilization":6.4,"resets_at":"2099-11-04T04:59:59.943648+00:00"},
+ "seven_day":{"utilization":35.5,"resets_at":"2099-11-06T03:59:59+00:00"},
+ "seven_day_opus":{"utilization":3.0,"resets_at":null},
+ "seven_day_sonnet":null,
+ "extra_usage":{"is_enabled":false}}
+'@) "max"
+    if ($claude.type -ne "claude_usage" -or -not $claude.ok -or $claude.plan -ne "max") { throw "Self-test failed: Claude payload shape" }
+    if ($claude.fiveHour.remainingPercent -ne 94 -or $claude.weekly.remainingPercent -ne 64) { throw "Self-test failed: Claude utilization" }
+    if ($claude.fiveHour.resetAt -ne 4097451599 -or $claude.fiveHour.resetText -eq "--") { throw "Self-test failed: Claude reset time" }
+    if ($claude.modelLabel -ne "OPUS WEEK" -or $claude.modelWeekly.remainingPercent -ne 97) { throw "Self-test failed: Claude model weekly fallback" }
+    $claudeMissing = New-ClaudeUsagePayload @{ five_hour = $null; seven_day = @{ utilization = "bad" } }
+    if ($claudeMissing.fiveHour.available -or $claudeMissing.weekly.available -or $claudeMissing.modelWeekly.available) { throw "Self-test failed: Claude missing windows" }
+    $claudeDemo = Get-ClaudeUsageMessage -Demo
+    if (-not $claudeDemo.fiveHour.available -or $claudeDemo.modelLabel -ne "SONNET WEEK") { throw "Self-test failed: Claude demo payload" }
+
     $testRoot = Join-Path ([IO.Path]::GetTempPath()) ("codex-usage-bridge-test-" + [guid]::NewGuid().ToString("N"))
     $fakeServerPath = Join-Path $testRoot "fake-app-server.ps1"
     $fakeCommandPath = Join-Path $testRoot "fake-codex.cmd"
     $null = New-Item -Path $testRoot -ItemType Directory
     try {
+        $tokenEnv = $env:CLAUDE_CODE_OAUTH_TOKEN
+        try {
+            $env:CLAUDE_CODE_OAUTH_TOKEN = $null
+            $credentialsPath = Join-Path $testRoot ".credentials.json"
+            $future = [DateTimeOffset]::UtcNow.AddHours(1).ToUnixTimeMilliseconds()
+            Set-Content -LiteralPath $credentialsPath -Encoding UTF8 -Value ('{"claudeAiOauth":{"accessToken":"test-token","expiresAt":' + $future + ',"subscriptionType":"pro"}}')
+            $auth = Read-ClaudeOAuth -CredentialsPath $credentialsPath
+            if ($auth.Token -ne "test-token" -or $auth.Plan -ne "pro") { throw "Self-test failed: Claude credentials" }
+            Set-Content -LiteralPath $credentialsPath -Encoding UTF8 -Value '{"claudeAiOauth":{"accessToken":"old","expiresAt":1000}}'
+            $expired = $false
+            try { $null = Read-ClaudeOAuth -CredentialsPath $credentialsPath } catch [InvalidOperationException] { $expired = $true }
+            if (-not $expired) { throw "Self-test failed: expired Claude token" }
+        } finally {
+            $env:CLAUDE_CODE_OAUTH_TOKEN = $tokenEnv
+        }
+
         $gadgetSample = & {
             function Read-HwinfoGadgetSensors {
                 $sensors = ConvertFrom-Json @'

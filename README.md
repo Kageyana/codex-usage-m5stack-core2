@@ -1,14 +1,15 @@
-# M5Stack Core2 用 Codex 利用枠・PC センサーモニター
+# M5Stack Core2 用 Codex・Claude Code 利用枠・PC センサーモニター
 
-USB で接続した M5Stack Core2（320 × 240）に、Codex の利用枠と Windows PC のセンサー値を表示します。Windows 側の PowerShell ブリッジがローカルの `codex app-server` と HWiNFO64 から値を取得し、表示に必要なデータを USB シリアルで送ります。Codex の認証は Windows PC 上で行います。
+USB で接続した M5Stack Core2（320 × 240）に、Codex と Claude Code の利用枠、Windows PC のセンサー値を表示します。Windows 側の PowerShell ブリッジがローカルの `codex app-server`、Claude Code のサインイン情報、HWiNFO64 から値を取得し、表示に必要なデータを USB シリアルで送ります。Codex・Claude Code の認証は Windows PC 上で行います。
 
 ## 画面と操作
 
-Core2 下部の **左（A）または右（C）** を押すと画面が切り替わります。同じボタンをもう一度押すと元の画面に戻ります。
+Core2 下部の **右（C）** で次の画面、**左（A）** で前の画面に切り替わります。画面は `CODEX USAGE` → `CLAUDE USAGE` → `PC SENSORS` の順に循環し、画面下部に A・C で移る先の画面名が表示されます。
 
 | 画面 | 表示内容 |
 | --- | --- |
 | `CODEX USAGE` | 5時間枠と週間枠の残り割合、リセット時刻・残り時間、クレジット残高、プラン、更新時刻 |
+| `CLAUDE USAGE` | Claude Code の5時間枠と週間枠の残り割合、リセット時刻・残り時間、モデル別の週間枠（Sonnet または Opus）、プラン、更新時刻 |
 | `PC SENSORS` | CPU と GPU の温度・消費電力、電源ユニットの出力 |
 
 どちらの画面にも USB の接続状態が表示され、ブリッジからの受信を確認すると `USB OK` に切り替わります。
@@ -28,8 +29,9 @@ GPU 名の `MEM` はメモリジャンクション温度、`CORE` はコア温�
 
 - Windows 11 と Windows PowerShell 5.1 または PowerShell 7
 - サインイン済みの Codex CLI または Windows 版 Codex デスクトップアプリ
+- Claude の利用枠を表示する場合は、Claude.ai アカウント（Pro / Max）でサインイン済みの Claude Code
 - M5Stack Core2 とデータ通信対応の USB ケーブル
-- ファームウェアを書き込むための PlatformIO
+- Python install manager が管理する Python 3.14 と PlatformIO Core（`python -m pip install platformio`）
 - CPU・電源出力などを計測する場合は HWiNFO64
 
 PlatformIO は [firmware/platformio.ini](firmware/platformio.ini) の設定に従い、M5Unified と ArduinoJson を取得します。ブリッジは PowerShell と .NET のシリアル通信機能を使います。
@@ -40,10 +42,10 @@ PlatformIO は [firmware/platformio.ini](firmware/platformio.ini) の設定に�
 
 ### 1. ファームウェアを書き込む
 
-PlatformIO で `firmware` フォルダーを開いて **Upload** を実行するか、次のコマンドを実行します。
+VS Code の PlatformIO で `firmware` フォルダーを開いて **Upload** を実行するか、次のコマンドを実行します。新しい端末で `python -m platformio --version` を実行して起動を確認できます。
 
 ```powershell
-pio run -d firmware -t upload --upload-port COM3
+python -m platformio run -d firmware -t upload --upload-port COM3
 ```
 
 ブリッジが COM ポートを使用中の場合は、先にそのブリッジを停止します。USB シリアルの既定速度は 115200 bps です。初期設定では PC からの受信を待つ間は液晶が消灯し、ブリッジからのデータを受信すると点灯します。
@@ -54,7 +56,7 @@ pio run -d firmware -t upload --upload-port COM3
 .\bridge\run_bridge.ps1 -Demo
 ```
 
-デモでは Codex とセンサーのサンプル値を表示します。A または C を押して、2つの画面を確認できます。自動検出で接続できない場合は `-Port COM3` のように USB シリアルポートを指定します。
+デモでは Codex・Claude Code とセンサーのサンプル値を表示します。A または C を押して、3つの画面を確認できます。自動検出で接続できない場合は `-Port COM3` のように USB シリアルポートを指定します。
 
 ### 3. 通常運転を開始する
 
@@ -79,6 +81,17 @@ Codex CLI を使う場合は `codex --version` で確認できます。`PATH` �
 - 自動起動を止めるには、タスク スケジューラで該当タスクを無効にします。
 - 登録を省いて手動で実行するには `-NoStartupRegistration` を付けます。`-Demo` でも登録処理は省かれます。
 - ログオン後にセンサー値も自動で表示するには、HWiNFO64 の自動起動も同じ Windows ユーザーで設定します。
+
+## Claude Code の利用枠
+
+ブリッジは Claude Code がこの PC に保存したサインイン情報（`%USERPROFILE%\.claude\.credentials.json`、`CLAUDE_CONFIG_DIR` を設定している場合はその中の `.credentials.json`）からアクセストークンを読み、Claude Code の `/usage` と同じ利用枠エンドポイント（`https://api.anthropic.com/api/oauth/usage`）に問い合わせます。環境変数 `CLAUDE_CODE_OAUTH_TOKEN` があればそちらを優先します。トークンは Anthropic への問い合わせだけに使い、Core2 には送りません。
+
+- このエンドポイントは公開ドキュメントのない API のため、将来の Claude Code の変更で取得できなくなる場合があります。
+- 取得間隔は `-ClaudeInterval`（既定60秒、最小30秒）で変えられます。
+- ブリッジはトークンを更新しません。トークンの期限が切れると `Claude sign-in expired` と表示されるので、`claude` を起動すると Claude Code が更新し、次回の取得から表示が戻ります。
+- サインインしていない場合や API キーだけで使っている場合は `Claude Code not signed in` と表示されます。
+
+`seven_day_sonnet` が返されればその値を `SONNET WEEK` として、なければ `seven_day_opus` を `OPUS WEEK` として下段に表示します。
 
 ## HWiNFO64 の設定
 
@@ -105,6 +118,7 @@ HWiNFO64 を起動し、センサー設定の **HWiNFO Gadget** タブでガジ�
 | `-Interval 30` | Codex 利用枠の更新間隔（秒）。既定は30秒 |
 | `-ReconnectInterval 2` | USB や Codex app-server の再接続間隔（秒）。既定は2秒 |
 | `-CodexBin <パス>` | 使用する Codex 実行ファイルを指定 |
+| `-ClaudeInterval 60` | Claude Code 利用枠の更新間隔（秒）。既定は60秒、最小30秒 |
 | `-Demo` | サンプル値を表示 |
 | `-NoStartupRegistration` | ログオンタスクの自動登録を省略 |
 
@@ -154,6 +168,12 @@ Codex app-server の停止や利用枠取得エラーが発生すると、ブリ
 }
 ```
 
+Claude Code の利用枠は `claude_usage` で送ります。`fiveHour`・`weekly`・`modelWeekly` の形式は Codex と同じで、取得に失敗した場合は `ok: false` と `error` を送ります。
+
+```json
+{"type":"claude_usage","ok":true,"updated":"14:27:12","plan":"max","fiveHour":{"available":true,"remainingPercent":73,"usedPercent":27,"resetAt":1789281660,"resetText":"16:41","resetInText":"2h 41m"},"weekly":{"available":true,"remainingPercent":56,"usedPercent":44,"resetAt":1789560000,"resetText":"09/14 19:00","resetInText":"3d 5h"},"modelLabel":"SONNET WEEK","modelWeekly":{"available":true,"remainingPercent":88,"usedPercent":12,"resetAt":1789560000,"resetText":"09/14 19:00","resetInText":"3d 5h"}}
+```
+
 センサー値は `pc_sensors` で送ります。取得できない値は `null` です。GPU の `temperatureKind` が付く場合、その値は `memory` または `core` です。
 
 ```json
@@ -168,11 +188,12 @@ Codex app-server の停止や利用枠取得エラーが発生すると、ブリ
 | --- | --- |
 | [bridge/run_bridge.ps1](bridge/run_bridge.ps1) | ブリッジの起動とログオンタスクの登録 |
 | [bridge/codex_usage_bridge.ps1](bridge/codex_usage_bridge.ps1) | Codex 利用枠の取得、シリアル送信、再接続 |
+| [bridge/claude_usage.ps1](bridge/claude_usage.ps1) | Claude Code 利用枠の取得 |
 | [bridge/pc_sensors.ps1](bridge/pc_sensors.ps1) | HWiNFO・NVIDIA からのセンサー値の取得 |
 | [firmware/src/main.cpp](firmware/src/main.cpp) | Core2 の画面表示とボタン操作 |
 | [tests/test_bridge.ps1](tests/test_bridge.ps1) | ブリッジのセルフテスト |
 
 ```powershell
 powershell -NoProfile -File .\tests\test_bridge.ps1
-pio run -d firmware
+python -m platformio run -d firmware
 ```

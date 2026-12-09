@@ -24,6 +24,11 @@ constexpr const char* SENSOR_LABELS[SENSOR_COUNT] = {"GPU 0 CORE", "GPU 1 CORE",
 constexpr const char* MEMORY_TEMPERATURE_LABELS[SENSOR_COUNT] = {"GPU 0 MEM", "GPU 1 MEM", "CPU"};
 constexpr const char* SENSOR_KEYS[SENSOR_COUNT] = {"gpu0", "gpu1", "cpu"};
 
+enum Page : uint8_t { PAGE_CODEX, PAGE_CLAUDE, PAGE_SENSORS, PAGE_COUNT };
+constexpr const char* PAGE_TITLES[PAGE_COUNT] = {"CODEX USAGE", "CLAUDE USAGE", "PC SENSORS"};
+constexpr const char* PAGE_SHORT_NAMES[PAGE_COUNT] = {"CODEX", "CLAUDE", "SENSORS"};
+constexpr const char* PROVIDER_NAMES[2] = {"Codex", "Claude"};
+
 struct WindowInfo {
   bool available = false;
   int remainingPercent = 0;
@@ -52,17 +57,26 @@ struct TileColorTransition {
   uint32_t startedAt = 0;
 };
 
-struct UsageState {
-  bool connected = false;
+struct ProviderUsage {
   bool valid = false;
   WindowInfo fiveHour;
   WindowInfo weekly;
+  // Codex only.
   bool creditsAvailable = false;
   bool creditsUnlimited = false;
   String creditsBalance = "--";
+  // Claude only: the model-specific weekly limit (Sonnet or Opus).
+  String modelLabel = "MODEL WEEK";
+  WindowInfo modelWeekly;
   String plan = "--";
   String updated = "--";
   String error = "Waiting for PC...";
+};
+
+struct UsageState {
+  bool connected = false;
+  ProviderUsage codex;
+  ProviderUsage claude;
   SensorReading sensorReadings[SENSOR_COUNT];
   String psuOutput = "-- W";
   uint32_t lastRxMs = 0;
@@ -74,7 +88,7 @@ TileColorTransition tileColors[SENSOR_COUNT];
 M5Canvas tileCanvas(&M5.Display);
 bool hasRenderedState = false;
 bool displayAsleep = false;
-bool showSensors = false;
+Page currentPage = PAGE_CODEX;
 String rxLine;
 
 uint16_t colorForPercent(int percent) {
@@ -124,7 +138,7 @@ void drawWindowCardFrame(int y, const char* title) {
   M5.Display.print(title);
 }
 
-void drawWindowContent(int y, const WindowInfo& w) {
+void drawWindowContent(int y, const WindowInfo& w, const char* provider) {
   // Keep the title and card frame intact; only clear the changing content.
   M5.Display.fillRect(16, y + 24, 288, 40, TFT_BLACK);
   M5.Display.fillRect(234, y + 4, 72, 23, TFT_BLACK);
@@ -133,7 +147,7 @@ void drawWindowContent(int y, const WindowInfo& w) {
     M5.Display.setTextSize(1);
     M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
     M5.Display.setCursor(18, y + 30);
-    M5.Display.print("Not reported by Codex");
+    M5.Display.printf("Not reported by %s", provider);
     return;
   }
 
@@ -158,21 +172,25 @@ void drawStaticLayout() {
   M5.Display.fillScreen(TFT_BLACK);
   M5.Display.setTextDatum(top_left);
 
-  M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
+  const uint16_t titleColor =
+      currentPage == PAGE_CLAUDE ? M5.Display.color565(217, 119, 87) : TFT_CYAN;
+  M5.Display.setTextColor(titleColor, TFT_BLACK);
   M5.Display.setTextSize(2);
   M5.Display.setCursor(10, 8);
-  M5.Display.print(showSensors ? "PC SENSORS" : "CODEX USAGE");
+  M5.Display.print(PAGE_TITLES[currentPage]);
 
-  if (showSensors) return;
+  if (currentPage == PAGE_SENSORS) return;
 
   drawWindowCardFrame(FIVE_HOUR_CARD_Y, "5 HOUR LIMIT");
   drawWindowCardFrame(WEEKLY_CARD_Y, "WEEKLY LIMIT");
 
   M5.Display.drawRoundRect(8, 182, 304, 42, 7, TFT_DARKGREY);
-  M5.Display.setTextSize(2);
-  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
-  M5.Display.setCursor(18, 190);
-  M5.Display.print("CREDITS");
+  if (currentPage == PAGE_CODEX) {
+    M5.Display.setTextSize(2);
+    M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+    M5.Display.setCursor(18, 190);
+    M5.Display.print("CREDITS");
+  }
 }
 
 void drawConnectionStatus(bool connected) {
@@ -183,7 +201,7 @@ void drawConnectionStatus(bool connected) {
   M5.Display.print(connected ? "USB OK" : "OFFLINE");
 }
 
-void drawCreditsContent(const UsageState& current) {
+void drawCreditsContent(const ProviderUsage& current) {
   M5.Display.fillRect(108, 185, 200, 24, TFT_BLACK);
   M5.Display.setTextSize(2);
   M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
@@ -195,7 +213,30 @@ void drawCreditsContent(const UsageState& current) {
   }
 }
 
-void drawFooterContent(const UsageState& current) {
+void drawModelWeeklyContent(const ProviderUsage& current) {
+  // The label comes from the bridge, so it is redrawn with the value.
+  M5.Display.fillRect(12, 185, 296, 21, TFT_BLACK);
+  M5.Display.setTextSize(2);
+  M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
+  M5.Display.setCursor(18, 190);
+  M5.Display.print(current.modelLabel.substring(0, 11));
+  const WindowInfo& w = current.modelWeekly;
+  if (!w.available) {
+    M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    M5.Display.setCursor(166, 190);
+    M5.Display.print("--");
+    return;
+  }
+  M5.Display.setTextColor(colorForPercent(w.remainingPercent), TFT_BLACK);
+  M5.Display.setCursor(166, 190);
+  M5.Display.printf("%d%%", w.remainingPercent);
+  M5.Display.setTextSize(1);
+  M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  M5.Display.setCursor(226, 194);
+  M5.Display.printf("in %s", w.resetInText.c_str());
+}
+
+void drawFooterContent(const ProviderUsage& current) {
   M5.Display.fillRect(12, 206, 296, 17, TFT_BLACK);
   M5.Display.setTextSize(1);
   M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
@@ -205,16 +246,29 @@ void drawFooterContent(const UsageState& current) {
   M5.Display.printf("Updated: %s", current.updated.c_str());
 }
 
+const ProviderUsage* providerForPage(const UsageState& current) {
+  if (currentPage == PAGE_CODEX) return &current.codex;
+  if (currentPage == PAGE_CLAUDE) return &current.claude;
+  return nullptr;
+}
+
 void drawBottomLine(const UsageState& current) {
   M5.Display.fillRect(8, 225, 304, 15, TFT_BLACK);
   M5.Display.setTextSize(1);
   M5.Display.setCursor(10, 228);
-  if (!showSensors && !current.valid && current.error.length() > 0) {
+  const ProviderUsage* provider = providerForPage(current);
+  if (provider && !provider->valid && provider->error.length() > 0) {
     M5.Display.setTextColor(TFT_RED, TFT_BLACK);
-    M5.Display.print(current.error.substring(0, 48));
+    M5.Display.print(provider->error.substring(0, 48));
   } else {
+    const int prev = (currentPage + PAGE_COUNT - 1) % PAGE_COUNT;
+    const int next = (currentPage + 1) % PAGE_COUNT;
     M5.Display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-    M5.Display.print(showSensors ? "A / C: CODEX USAGE" : "A / C: PC SENSORS");
+    M5.Display.printf("< A: %s", PAGE_SHORT_NAMES[prev]);
+    char right[24];
+    snprintf(right, sizeof(right), "C: %s >", PAGE_SHORT_NAMES[next]);
+    M5.Display.setCursor(310 - 6 * static_cast<int>(strlen(right)), 228);
+    M5.Display.print(right);
   }
 }
 
@@ -304,21 +358,27 @@ void animateTemperatureTiles() {
   }
 }
 
-void refreshCodexContent() {
-  if (!hasRenderedState || !windowEquals(state.fiveHour, renderedState.fiveHour)) {
-    drawWindowContent(FIVE_HOUR_CARD_Y, state.fiveHour);
+void refreshUsageContent(const ProviderUsage& current, const ProviderUsage& rendered,
+                         const char* providerName, bool claude) {
+  if (!hasRenderedState || !windowEquals(current.fiveHour, rendered.fiveHour)) {
+    drawWindowContent(FIVE_HOUR_CARD_Y, current.fiveHour, providerName);
   }
-  if (!hasRenderedState || !windowEquals(state.weekly, renderedState.weekly)) {
-    drawWindowContent(WEEKLY_CARD_Y, state.weekly);
+  if (!hasRenderedState || !windowEquals(current.weekly, rendered.weekly)) {
+    drawWindowContent(WEEKLY_CARD_Y, current.weekly, providerName);
   }
-  if (!hasRenderedState || state.creditsAvailable != renderedState.creditsAvailable ||
-      state.creditsUnlimited != renderedState.creditsUnlimited ||
-      state.creditsBalance != renderedState.creditsBalance) {
-    drawCreditsContent(state);
+  if (claude) {
+    if (!hasRenderedState || current.modelLabel != rendered.modelLabel ||
+        !windowEquals(current.modelWeekly, rendered.modelWeekly)) {
+      drawModelWeeklyContent(current);
+    }
+  } else if (!hasRenderedState || current.creditsAvailable != rendered.creditsAvailable ||
+             current.creditsUnlimited != rendered.creditsUnlimited ||
+             current.creditsBalance != rendered.creditsBalance) {
+    drawCreditsContent(current);
   }
-  if (!hasRenderedState || state.plan != renderedState.plan ||
-      state.updated != renderedState.updated) {
-    drawFooterContent(state);
+  if (!hasRenderedState || current.plan != rendered.plan ||
+      current.updated != rendered.updated) {
+    drawFooterContent(current);
   }
 }
 
@@ -350,13 +410,18 @@ void refreshScreen() {
   if (!hasRenderedState || state.connected != renderedState.connected) {
     drawConnectionStatus(state.connected);
   }
-  if (showSensors) {
+  if (currentPage == PAGE_SENSORS) {
     refreshSensorContent();
+  } else if (currentPage == PAGE_CLAUDE) {
+    refreshUsageContent(state.claude, renderedState.claude, PROVIDER_NAMES[1], true);
   } else {
-    refreshCodexContent();
+    refreshUsageContent(state.codex, renderedState.codex, PROVIDER_NAMES[0], false);
   }
-  if (!hasRenderedState || state.valid != renderedState.valid ||
-      state.error != renderedState.error) {
+  const ProviderUsage* provider = providerForPage(state);
+  const ProviderUsage* renderedProvider = providerForPage(renderedState);
+  if (!hasRenderedState ||
+      (provider && (provider->valid != renderedProvider->valid ||
+                    provider->error != renderedProvider->error))) {
     drawBottomLine(state);
   }
 
@@ -420,12 +485,47 @@ void updateSensorReading(JsonVariantConst sensor, SensorReading& reading) {
   }
 }
 
+void setProviderErrors(const char* message) {
+  for (ProviderUsage* provider : {&state.codex, &state.claude}) {
+    provider->valid = false;
+    provider->error = message;
+  }
+}
+
+void handleUsageMessage(JsonDocument& doc, ProviderUsage& usage, bool claude) {
+  state.connected = true;
+  state.lastRxMs = millis();
+  setDisplayAwake(true);
+  usage.valid = doc["ok"] | false;
+  usage.updated = String((const char*)(doc["updated"] | "--"));
+
+  if (!usage.valid) {
+    usage.error = String((const char*)(doc["error"] | (claude ? "Claude read failed" : "Codex read failed")));
+    refreshScreen();
+    return;
+  }
+
+  usage.error = "";
+  parseWindow(doc["fiveHour"], usage.fiveHour);
+  parseWindow(doc["weekly"], usage.weekly);
+  usage.plan = String((const char*)(doc["plan"] | "--"));
+  if (claude) {
+    usage.modelLabel = String((const char*)(doc["modelLabel"] | "MODEL WEEK"));
+    parseWindow(doc["modelWeekly"], usage.modelWeekly);
+  } else {
+    JsonVariantConst credits = doc["credits"];
+    usage.creditsAvailable = credits["available"] | false;
+    usage.creditsUnlimited = credits["unlimited"] | false;
+    usage.creditsBalance = String((const char*)(credits["balance"] | "--"));
+  }
+  refreshScreen();
+}
+
 void handleJsonLine(const String& line) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, line);
   if (err) {
-    state.valid = false;
-    state.error = "Bad JSON from PC";
+    setProviderErrors("Bad JSON from PC");
     refreshScreen();
     return;
   }
@@ -433,7 +533,8 @@ void handleJsonLine(const String& line) {
   String messageType = String((const char*)(doc["type"] | ""));
   if (messageType == "codex_heartbeat") {
     state.connected = true;
-    state.error = "";
+    state.codex.error = "";
+    state.claude.error = "";
     state.lastRxMs = millis();
     setDisplayAwake(true);
     // Heartbeats can be the first message after a USB reconnect.  Redraw
@@ -453,30 +554,11 @@ void handleJsonLine(const String& line) {
     refreshScreen();
     return;
   }
-  if (messageType != "codex_usage") return;
-
-  state.connected = true;
-  state.lastRxMs = millis();
-  setDisplayAwake(true);
-  state.valid = doc["ok"] | false;
-  state.updated = String((const char*)(doc["updated"] | "--"));
-
-  if (!state.valid) {
-    state.error = String((const char*)(doc["error"] | "Codex read failed"));
-    refreshScreen();
-    return;
+  if (messageType == "codex_usage") {
+    handleUsageMessage(doc, state.codex, false);
+  } else if (messageType == "claude_usage") {
+    handleUsageMessage(doc, state.claude, true);
   }
-
-  state.error = "";
-  parseWindow(doc["fiveHour"], state.fiveHour);
-  parseWindow(doc["weekly"], state.weekly);
-
-  JsonVariantConst credits = doc["credits"];
-  state.creditsAvailable = credits["available"] | false;
-  state.creditsUnlimited = credits["unlimited"] | false;
-  state.creditsBalance = String((const char*)(credits["balance"] | "--"));
-  state.plan = String((const char*)(doc["plan"] | "--"));
-  refreshScreen();
 }
 }  // namespace
 
@@ -503,7 +585,8 @@ void setup() {
 void loop() {
   M5.update();
   if (!displayAsleep && (M5.BtnA.wasPressed() || M5.BtnC.wasPressed())) {
-    showSensors = !showSensors;
+    const int step = M5.BtnA.wasPressed() ? PAGE_COUNT - 1 : 1;
+    currentPage = static_cast<Page>((currentPage + step) % PAGE_COUNT);
     hasRenderedState = false;
     refreshScreen();
   }
@@ -523,8 +606,7 @@ void loop() {
 
   if (state.connected && millis() - state.lastRxMs > PC_DISCONNECT_AFTER_MS) {
     state.connected = false;
-    state.valid = false;
-    state.error = "PC disconnected";
+    setProviderErrors("PC disconnected");
     for (auto& reading : state.sensorReadings) {
       reading.temperature = MISSING_TEMPERATURE;
       reading.power = "-- W";
@@ -533,7 +615,7 @@ void loop() {
       if (POWER_OFF_ON_DISCONNECT) {
         refreshScreen();
         delay(700);
-        state.error = "Power off...";
+        setProviderErrors("Power off...");
         refreshScreen();
         delay(500);
         M5.Power.powerOff();
@@ -546,6 +628,6 @@ void loop() {
       }
   }
 
-  if (showSensors && !displayAsleep) animateTemperatureTiles();
+  if (currentPage == PAGE_SENSORS && !displayAsleep) animateTemperatureTiles();
   delay(5);
 }
