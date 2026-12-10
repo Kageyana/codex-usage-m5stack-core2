@@ -10,6 +10,7 @@ param(
     [string]$CodexBin = "codex",
     [ValidateRange(30, 86400)]
     [double]$ClaudeInterval = 60,
+    [string]$ClaudeBin = "claude",
     [switch]$Demo,
     [switch]$SelfTest
 )
@@ -616,7 +617,7 @@ function Invoke-SerialSession {
                 $nextSensorRefreshAt = $clock.Elapsed.TotalSeconds + 5
             }
             if ($clock.Elapsed.TotalSeconds -ge $nextClaudeRefreshAt) {
-                Write-SerialMessage (Get-ClaudeUsageMessage -Demo:$Demo)
+                Write-SerialMessage (Get-ClaudeUsageMessage -Demo:$Demo -Executable $ClaudeBin)
                 $nextClaudeRefreshAt = $clock.Elapsed.TotalSeconds + $ClaudeInterval
             }
             if (-not $Demo -and $null -eq $app) {
@@ -737,6 +738,49 @@ function Invoke-BridgeSelfTest {
             $expired = $false
             try { $null = Read-ClaudeOAuth -CredentialsPath $credentialsPath } catch [InvalidOperationException] { $expired = $true }
             if (-not $expired) { throw "Self-test failed: expired Claude token" }
+
+            $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            if (Test-ClaudeSignInRefreshDue ([pscustomobject]@{ ExpiresAt = $nowMs + 3600000; FromEnvironment = $false })) { throw "Self-test failed: fresh Claude sign-in refreshed" }
+            if (-not (Test-ClaudeSignInRefreshDue ([pscustomobject]@{ ExpiresAt = $nowMs + 60000; FromEnvironment = $false }))) { throw "Self-test failed: expiring Claude sign-in not refreshed" }
+            if (Test-ClaudeSignInRefreshDue ([pscustomobject]@{ ExpiresAt = 1000; FromEnvironment = $true })) { throw "Self-test failed: environment Claude token refreshed" }
+
+            # Fake Claude Code commands: one renews the sign-in the way Claude Code does, one fails.
+            $fakeClaudeScript = Join-Path $testRoot "fake-claude.ps1"
+            @'
+if ($args -notcontains "/usage") { exit 2 }
+$expiresAt = [DateTimeOffset]::UtcNow.AddHours(8).ToUnixTimeMilliseconds()
+$path = Join-Path $env:CLAUDE_CONFIG_DIR ".credentials.json"
+Set-Content -LiteralPath $path -Encoding UTF8 -Value ('{"claudeAiOauth":{"accessToken":"renewed","expiresAt":' + $expiresAt + ',"subscriptionType":"pro"}}')
+'@ | Set-Content -LiteralPath $fakeClaudeScript -Encoding UTF8
+            $fakeClaudePath = Join-Path $testRoot "fake-claude.cmd"
+            Set-Content -LiteralPath $fakeClaudePath -Encoding ASCII -Value "@echo off`r`n`"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`" -NoProfile -ExecutionPolicy Bypass -File `"$fakeClaudeScript`" %*`r`n"
+            $failingClaudePath = Join-Path $testRoot "failing-claude.cmd"
+            Set-Content -LiteralPath $failingClaudePath -Encoding ASCII -Value "@echo off`r`necho refresh token expired 1>&2`r`nexit /b 3`r`n"
+
+            $configDir = $env:CLAUDE_CONFIG_DIR
+            $refreshSerial = [pscustomobject]@{ IsOpen = $true; Messages = [System.Collections.Generic.List[string]]::new() }
+            $refreshSerial | Add-Member -MemberType ScriptMethod -Name WriteLine -Value { param($line) $this.Messages.Add([string]$line) }
+            try {
+                $env:CLAUDE_CONFIG_DIR = $testRoot
+                $script:SerialPort = $refreshSerial
+                $script:LastHeartbeatUtc = [DateTime]::MinValue
+                $script:ClaudeNextRefreshAttemptUtc = [DateTime]::MinValue
+                $renewed = Update-ClaudeSignIn -Auth (Read-ClaudeOAuth -AllowExpired) -Executable $fakeClaudePath
+                if ($renewed.Token -ne "renewed" -or (Test-ClaudeSignInRefreshDue $renewed)) { throw "Self-test failed: Claude sign-in refresh" }
+
+                Set-Content -LiteralPath $credentialsPath -Encoding UTF8 -Value '{"claudeAiOauth":{"accessToken":"old","expiresAt":1000}}'
+                $failed = Update-ClaudeSignIn -Auth (Read-ClaudeOAuth -AllowExpired) -Executable $failingClaudePath
+                if ($failed.Token -ne "old" -or $script:ClaudeLastRefreshError -notmatch "exit 3") { throw "Self-test failed: failed Claude sign-in refresh" }
+                $throttled = Update-ClaudeSignIn -Auth $failed -Executable $fakeClaudePath
+                if ($throttled.Token -ne "old") { throw "Self-test failed: Claude sign-in refresh retry delay" }
+                $expiredMessage = Get-ClaudeUsageMessage -Executable $fakeClaudePath
+                if ($expiredMessage.ok -or $expiredMessage.error -notmatch "exit 3") { throw "Self-test failed: Claude refresh error payload" }
+            } finally {
+                $env:CLAUDE_CONFIG_DIR = $configDir
+                $script:SerialPort = $null
+                $script:ClaudeNextRefreshAttemptUtc = [DateTime]::MinValue
+                $script:ClaudeLastRefreshError = $null
+            }
         } finally {
             $env:CLAUDE_CODE_OAUTH_TOKEN = $tokenEnv
         }

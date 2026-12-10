@@ -88,7 +88,10 @@ Codex CLI を使う場合は `codex --version` で確認できます。`PATH` �
 
 - このエンドポイントは公開ドキュメントのない API のため、将来の Claude Code の変更で取得できなくなる場合があります。
 - 取得間隔は `-ClaudeInterval`（既定60秒、最小30秒）で変えられます。
-- ブリッジはトークンを更新しません。トークンの期限が切れると `Claude sign-in expired` と表示されるので、`claude` を起動すると Claude Code が更新し、次回の取得から表示が戻ります。
+- トークンの期限が5分以内に迫ると、ブリッジは裏で `claude -p /usage` を実行し、Claude Code 自身にトークンを更新させます。モデルへの問い合わせは行わないので、利用枠は消費しません。資格情報ファイルを書き換えるのは Claude Code だけなので、ふだん使う Claude Code のサインインには影響しません。
+- 実行する Claude Code は `-ClaudeBin` で指定できます。省略時は PATH 上の `claude`、見つからなければ `%USERPROFILE%\.local\bin\claude.exe` を使います。
+- 更新に失敗した場合は5分後に再試行します。サインイン自体の有効期限が切れた場合などは `Claude sign-in expired` と表示されるので、`claude` を起動して `/login` してください。
+- `CLAUDE_CODE_OAUTH_TOKEN` を使っている場合は自動更新しません。
 - サインインしていない場合や API キーだけで使っている場合は `Claude Code not signed in` と表示されます。
 
 `seven_day_sonnet` が返されればその値を `SONNET WEEK` として、なければ `seven_day_opus` を `OPUS WEEK` として下段に表示します。
@@ -119,6 +122,7 @@ HWiNFO64 を起動し、センサー設定の **HWiNFO Gadget** タブでガジ�
 | `-ReconnectInterval 2` | USB や Codex app-server の再接続間隔（秒）。既定は2秒 |
 | `-CodexBin <パス>` | 使用する Codex 実行ファイルを指定 |
 | `-ClaudeInterval 60` | Claude Code 利用枠の更新間隔（秒）。既定は60秒、最小30秒 |
+| `-ClaudeBin <パス>` | サインイン情報の更新に使う Claude Code 実行ファイルを指定 |
 | `-Demo` | サンプル値を表示 |
 | `-NoStartupRegistration` | ログオンタスクの自動登録を省略 |
 

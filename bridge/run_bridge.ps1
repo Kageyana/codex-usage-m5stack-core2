@@ -10,6 +10,7 @@ param(
     [string]$CodexBin = "codex",
     [ValidateRange(30, 86400)]
     [double]$ClaudeInterval = 60,
+    [string]$ClaudeBin = "claude",
     [switch]$Demo,
     [switch]$NoStartupRegistration
 )
@@ -22,7 +23,7 @@ function Register-BridgeStartupTask {
 
     $windowsPowerShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $startupArguments = @('-NoProfile', '-WindowStyle', 'Hidden', '-File', ('"' + $ScriptPath + '"'), '-NoStartupRegistration')
-    foreach ($name in @('Port', 'Baud', 'Interval', 'ReconnectInterval', 'CodexBin', 'ClaudeInterval')) {
+    foreach ($name in @('Port', 'Baud', 'Interval', 'ReconnectInterval', 'CodexBin', 'ClaudeInterval', 'ClaudeBin')) {
         if (-not $BridgeParameters.ContainsKey($name)) { continue }
         $value = [Convert]::ToString($BridgeParameters[$name], [Globalization.CultureInfo]::InvariantCulture)
         # Double backslashes before embedded quotes and the closing quote.

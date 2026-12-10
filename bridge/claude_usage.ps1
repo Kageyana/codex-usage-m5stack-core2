@@ -4,6 +4,12 @@
 
 $script:ClaudeUsageUri = "https://api.anthropic.com/api/oauth/usage"
 $script:ClaudeHttpClient = $null
+# Ask Claude Code to refresh the sign-in this long before it expires, and wait
+# this long before asking again after an attempt that did not refresh it.
+$script:ClaudeRefreshLeadSeconds = 300
+$script:ClaudeRefreshRetrySeconds = 300
+$script:ClaudeNextRefreshAttemptUtc = [DateTime]::MinValue
+$script:ClaudeLastRefreshError = $null
 
 function Get-ClaudeCredentialsPath {
     $configDir = $env:CLAUDE_CONFIG_DIR
@@ -15,10 +21,10 @@ function Get-ClaudeCredentialsPath {
 }
 
 function Read-ClaudeOAuth {
-    param([string]$CredentialsPath = (Get-ClaudeCredentialsPath))
+    param([string]$CredentialsPath = (Get-ClaudeCredentialsPath), [switch]$AllowExpired)
 
     if ($env:CLAUDE_CODE_OAUTH_TOKEN) {
-        return [pscustomobject]@{ Token = $env:CLAUDE_CODE_OAUTH_TOKEN; Plan = "--" }
+        return [pscustomobject]@{ Token = $env:CLAUDE_CODE_OAUTH_TOKEN; Plan = "--"; ExpiresAt = $null; FromEnvironment = $true }
     }
     if (-not (Test-Path -LiteralPath $CredentialsPath -PathType Leaf)) {
         throw [InvalidOperationException]::new("Claude Code not signed in (run claude and /login)")
@@ -36,13 +42,140 @@ function Read-ClaudeOAuth {
         throw [InvalidOperationException]::new("Claude Code not signed in (run claude and /login)")
     }
     $expiresAt = ConvertTo-NullableInteger (Get-Field $oauth "expiresAt")
-    if ($null -ne $expiresAt -and $expiresAt -gt 0 -and
-        $expiresAt -lt [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) {
-        throw [InvalidOperationException]::new("Claude sign-in expired (start claude to refresh)")
-    }
     $plan = [string](Get-Field $oauth "subscriptionType")
     if (-not $plan) { $plan = "--" }
-    return [pscustomobject]@{ Token = $token; Plan = $plan }
+    $auth = [pscustomobject]@{ Token = $token; Plan = $plan; ExpiresAt = $expiresAt; FromEnvironment = $false }
+    if (-not $AllowExpired -and (Test-ClaudeSignInRefreshDue $auth -LeadSeconds 0)) {
+        throw [InvalidOperationException]::new("Claude sign-in expired (start claude to refresh)")
+    }
+    return $auth
+}
+
+function Test-ClaudeSignInRefreshDue {
+    param(
+        [Parameter(Mandatory)][object]$Auth,
+        [double]$LeadSeconds = $script:ClaudeRefreshLeadSeconds,
+        [long]$NowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    )
+
+    # A token from CLAUDE_CODE_OAUTH_TOKEN, or one without an expiry, is not ours to refresh.
+    if ($Auth.FromEnvironment -or $null -eq $Auth.ExpiresAt -or $Auth.ExpiresAt -le 0) { return $false }
+    return ($Auth.ExpiresAt - $NowMs) -lt ($LeadSeconds * 1000)
+}
+
+function Resolve-ClaudeExecutable {
+    param([Parameter(Mandatory)][string]$Name)
+
+    if ([IO.Path]::GetFileName($Name) -ne $Name) {
+        if (Test-Path -LiteralPath $Name -PathType Leaf) { return (Get-Item -LiteralPath $Name).FullName }
+        throw [InvalidOperationException]::new("Claude Code not found at '$Name' (check -ClaudeBin)")
+    }
+    $command = Get-Command -Name $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($command) { return $command.Source }
+    if ($Name -in @("claude", "claude.exe")) {
+        # Where the native installer puts it, for a PATH that lacks it.
+        $homeDir = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+        $path = Join-Path $homeDir ".local\bin\claude.exe"
+        if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
+    }
+    throw [InvalidOperationException]::new("Claude Code '$Name' not found (pass its path with -ClaudeBin)")
+}
+
+function Invoke-ClaudeSignInRefresh {
+    param([Parameter(Mandatory)][string]$Executable, [ValidateRange(5, 600)][int]$TimeoutSeconds = 90)
+
+    # Running /usage makes Claude Code refresh an expiring sign-in and save it
+    # itself, without sending a prompt to a model.  Claude Code stays the only
+    # writer of the credentials, so its own rotating refresh token stays valid.
+    $resolved = Resolve-ClaudeExecutable $Executable
+    $arguments = "-p /usage --no-session-persistence --strict-mcp-config"
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    if ([IO.Path]::GetExtension($resolved) -in @(".cmd", ".bat")) {
+        $comspec = if ($env:ComSpec) { $env:ComSpec } else { "cmd.exe" }
+        $startInfo.FileName = $comspec
+        $startInfo.Arguments = '/d /s /c ""' + $resolved.Replace('"', '""') + '" ' + $arguments + '"'
+    } else {
+        $startInfo.FileName = $resolved
+        $startInfo.Arguments = $arguments
+    }
+    $startInfo.WorkingDirectory = [IO.Path]::GetTempPath()
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+    $startInfo.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+    # When the bridge itself was started from a Claude Code session, do not let
+    # that session's settings (such as leaving sign-in refresh to its host) leak in.
+    foreach ($name in @($startInfo.EnvironmentVariables.Keys)) {
+        if ($name -match '^(CLAUDECODE|CLAUDE_CODE_.*)$') { $startInfo.EnvironmentVariables.Remove($name) }
+    }
+
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    $started = $false
+    try {
+        try {
+            $started = $process.Start()
+        } catch {
+            throw [InvalidOperationException]::new("Claude Code failed to start using '$resolved': $($_.Exception.Message)")
+        }
+        $process.StandardInput.Close()
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $process.HasExited) {
+            if ($timer.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+                throw [InvalidOperationException]::new("Claude sign-in refresh timed out")
+            }
+            Send-HeartbeatIfDue
+            Start-Sleep -Milliseconds 100
+        }
+        $process.WaitForExit()
+        [void]$stdoutTask.Wait(2000)
+        if ($process.ExitCode -ne 0) {
+            $detail = ""
+            if ($stderrTask.Wait(2000)) {
+                $detail = ($stderrTask.Result -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+            }
+            throw [InvalidOperationException]::new(("Claude sign-in refresh failed (exit {0}) {1}" -f $process.ExitCode, $detail).Trim())
+        }
+    } finally {
+        if ($started) {
+            try { if (-not $process.HasExited) { $process.Kill() } } catch { }
+        }
+        $process.Dispose()
+    }
+}
+
+function Update-ClaudeSignIn {
+    param([Parameter(Mandatory)][object]$Auth, [Parameter(Mandatory)][string]$Executable)
+
+    $now = [DateTime]::UtcNow
+    if ($now -lt $script:ClaudeNextRefreshAttemptUtc) { return $Auth }
+    $script:ClaudeNextRefreshAttemptUtc = $now.AddSeconds($script:ClaudeRefreshRetrySeconds)
+    Write-Host "[CLAUDE] refreshing sign-in with Claude Code"
+    try {
+        Invoke-ClaudeSignInRefresh -Executable $Executable
+    } catch [IO.IOException] {
+        throw
+    } catch {
+        $script:ClaudeLastRefreshError = $_.Exception.Message
+        [Console]::Error.WriteLine("[CLAUDE] {0}" -f $_.Exception.Message)
+        return $Auth
+    }
+
+    $updated = Read-ClaudeOAuth -AllowExpired
+    if ($updated.Token -ne $Auth.Token) {
+        Write-Host "[CLAUDE] sign-in refreshed"
+        $script:ClaudeLastRefreshError = $null
+        $script:ClaudeNextRefreshAttemptUtc = [DateTime]::MinValue
+    } else {
+        $script:ClaudeLastRefreshError = "Claude Code did not refresh the sign-in (run claude and /login)"
+        [Console]::Error.WriteLine("[CLAUDE] {0}" -f $script:ClaudeLastRefreshError)
+    }
+    return $updated
 }
 
 function ConvertTo-UnixSeconds {
@@ -180,7 +313,7 @@ function Invoke-ClaudeUsageRequest {
         Wait-ClaudeTask $bodyTask
         $status = [int]$response.StatusCode
         if ($status -eq 401 -or $status -eq 403) {
-            throw [InvalidOperationException]::new("Claude sign-in rejected (start claude to refresh)")
+            throw [UnauthorizedAccessException]::new("Claude sign-in rejected (run claude and /login)")
         }
         if ($status -eq 429) { throw [InvalidOperationException]::new("Claude usage API rate limited (HTTP 429)") }
         if (-not $response.IsSuccessStatusCode) {
@@ -199,12 +332,29 @@ function Invoke-ClaudeUsageRequest {
 }
 
 function Get-ClaudeUsageMessage {
-    param([switch]$Demo)
+    param([switch]$Demo, [string]$Executable = "claude")
 
     if ($Demo) { return New-ClaudeUsagePayload (New-ClaudeDemoUsage) "max" }
     try {
-        $auth = Read-ClaudeOAuth
-        $usage = Invoke-ClaudeUsageRequest -Token $auth.Token
+        $auth = Read-ClaudeOAuth -AllowExpired
+        if (Test-ClaudeSignInRefreshDue $auth) {
+            $auth = Update-ClaudeSignIn -Auth $auth -Executable $Executable
+        }
+        if (Test-ClaudeSignInRefreshDue $auth -LeadSeconds 0) {
+            $reason = if ($script:ClaudeLastRefreshError) { $script:ClaudeLastRefreshError } else { "run claude and /login" }
+            throw [InvalidOperationException]::new("Claude sign-in expired: $reason")
+        }
+        try {
+            $usage = Invoke-ClaudeUsageRequest -Token $auth.Token
+        } catch [UnauthorizedAccessException] {
+            # A token rejected before its expiry; let Claude Code try once to renew it.
+            $rejected = $_.Exception.Message
+            if ($auth.FromEnvironment) { throw [InvalidOperationException]::new($rejected) }
+            $refreshed = Update-ClaudeSignIn -Auth $auth -Executable $Executable
+            if ($refreshed.Token -eq $auth.Token) { throw [InvalidOperationException]::new($rejected) }
+            $auth = $refreshed
+            $usage = Invoke-ClaudeUsageRequest -Token $auth.Token
+        }
         $payload = New-ClaudeUsagePayload $usage $auth.Plan
         Write-Host "[CLAUDE] usage updated"
         return $payload
